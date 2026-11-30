@@ -38,20 +38,28 @@ mkdir -p "$(dirname "$OUT")" "$ROOT/logs"
 
 echo "[job] CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES model=$MODEL_ID port=$PORT start=$(date -Is)"
 
+requeue() {
+  NEW=$(sbatch --parsable --begin=now+20minutes --nice="${NICE:-0}" --time="${JOB_TIME:-4:00:00}" \
+    --partition="${PARTITION:-gpu}" --output="$(scontrol show job "$SLURM_JOB_ID" | sed -n 's/.*StdOut=//p')" \
+    --export=ALL "$ROOT/job.sh")
+  echo "[job] $1, job $NEW 로 20분 뒤 다시 제출"
+  set_status "queued $NEW"
+  exit 0
+}
+
 # AVOID_GPUS 에 적은 카드(예: 다른 사람 전용 카드)를 받으면 내려가고 20분 뒤로 다시 낸다.
 # slurm gres 에 카드 번호를 고르는 방법이 없어서 이렇게 한다.
-if [ -n "${AVOID_GPUS:-}" ]; then
-  for g in ${AVOID_GPUS//,/ }; do
-    if echo ",$CUDA_VISIBLE_DEVICES," | grep -q ",$g,"; then
-      NEW=$(sbatch --parsable --begin=now+20minutes --nice="${NICE:-0}" --time="${JOB_TIME:-4:00:00}" \
-        --partition="${PARTITION:-gpu}" --output="$(scontrol show job "$SLURM_JOB_ID" | sed -n 's/.*StdOut=//p')" \
-        --export=ALL "$ROOT/job.sh")
-      echo "[job] GPU $CUDA_VISIBLE_DEVICES 에 $g 가 있어 쓰지 않음, job $NEW 로 다시 제출"
-      set_status "queued $NEW"
-      exit 0
-    fi
-  done
-fi
+AVOID=${AVOID_GPUS:-}
+for g in ${AVOID//,/ }; do
+  if echo ",$CUDA_VISIBLE_DEVICES," | grep -q ",$g,"; then requeue "GPU $CUDA_VISIBLE_DEVICES 에 $g 가 있어 쓰지 않음"; fi
+done
+
+# slurm 이 준 카드가 실제로는 이미 차 있을 수 있다. cgroup 격리가 없어 다른 job 이 배정과 다른 카드를
+# 쓰기도 한다(2026-11-25·26, 배정은 2·3 인데 0·1 에서 돈 job). 그대로 띄우면 vLLM 이 메모리 부족으로 죽으므로 비켜 간다.
+for g in ${CUDA_VISIBLE_DEVICES//,/ }; do
+  used=$(nvidia-smi -i "$g" --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | tr -d ' ')
+  if [ -n "$used" ] && [ "$used" -gt "${BUSY_MIB:-2000}" ]; then requeue "GPU $g 가 이미 ${used}MiB 쓰는 중"; fi
+done
 
 set_status "running $SLURM_JOB_ID"
 export MODEL_ID REASONING_PARSER PAPERS HF_EXTRA_CACHES
