@@ -131,3 +131,5 @@ GPU_REMOTE_DIR = os.getenv("GPU_REMOTE_DIR", "")
 GPU_BATCH_MAX_AGE_HOURS = 36  # 이보다 오래 안 끝난 배치는 버리고 그 논문들을 다시 보낸다
 GPU_BATCH_DIR = os.path.join(BASE_DIR, "gpu_batches")  # 배치 상태·받아 온 결과
 FIGURE_DIR = os.path.join(BASE_DIR, "figures")  # 대표 그림 PNG
+# GPU 배치가 실패·지연되면 알릴 곳. Slack 사용자 ID(봇 DM) 또는 채널 ID. 비우면 로그만
+GPU_ALERT_SLACK = os.getenv("GPU_ALERT_SLACK", "")

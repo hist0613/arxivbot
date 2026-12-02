@@ -22,14 +22,26 @@ from settings import (
     GPU_BATCH_DIR,
     GPU_BATCH_MAX_AGE_HOURS,
     FIGURE_DIR,
+    GPU_ALERT_SLACK,
 )
 
 
-def make_gpu_batch(cache):
+def make_alert(workspaces):
+    """GPU 배치 문제를 GPU_ALERT_SLACK(사용자 ID 면 봇 DM, 채널 ID 면 그 채널)로 보낸다. 비어 있으면 로그만."""
+    if not GPU_ALERT_SLACK:
+        return None
+    slack = next((w for w in workspaces if w.service_type == "slack"), None)
+    if slack is None:
+        return None
+    client = WebClient(slack.slack_token)
+    return lambda text: client.chat_postMessage(channel=GPU_ALERT_SLACK, text=f"[arxivbot] {text}")
+
+
+def make_gpu_batch(cache, notify=None):
     if not GPU_SSH_HOST or not GPU_REMOTE_DIR:
         raise RuntimeError("SUMMARY_BACKEND=gpu 인데 .env 에 GPU_SSH_HOST·GPU_REMOTE_DIR 가 없다")
     return GpuBatch(cache, Remote(GPU_SSH_HOST, GPU_REMOTE_DIR), GPU_BATCH_DIR, FIGURE_DIR,
-                    GPU_BATCH_MAX_AGE_HOURS)
+                    GPU_BATCH_MAX_AGE_HOURS, notify=notify)
 
 
 async def main():
@@ -51,7 +63,7 @@ async def main():
 
     fields = set(field for workspace in workspaces for field in workspace.fields)
     use_gpu = SUMMARY_BACKEND == "gpu"
-    gpu = make_gpu_batch(cache) if use_gpu else None
+    gpu = make_gpu_batch(cache, make_alert(workspaces)) if use_gpu else None
     if gpu:
         # 지난 실행 때 보낸 배치 중 끝난 것을 먼저 받아 온다
         gpu.collect()
@@ -64,7 +76,7 @@ async def main():
         try:
             gpu.submit(papers)
         except Exception as e:  # 서버가 안 받아도 이미 요약된 논문 게시는 계속한다
-            logger.error(f"[gpu] submit 실패: {e}")
+            gpu._alert(f"GPU 배치를 서버로 보내지 못했습니다: {e}")
         # 요약이 아직 없는 논문은 이번에 게시하지 않는다. 결과가 온 뒤의 실행에서 게시된다.
         new_papers = {
             field: [p for p in papers_ if cache.has_paper_summarization(get_paper_info(p[0], p[1]))]

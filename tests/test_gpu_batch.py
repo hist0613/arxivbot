@@ -36,6 +36,8 @@ class FakeRemote:
             return path.read_text() if path.exists() else "missing\n"
         if command.startswith("test -d"):
             return "yes\n" if (self.root / command.split()[2]).is_dir() else "no\n"
+        if command.startswith("(tail"):
+            return "AttributeError: 'NoneType' object has no attribute 'children'\n"
         if command.startswith("mkdir -p"):
             (self.root / command.split()[2]).mkdir(parents=True, exist_ok=True)
         return ""
@@ -59,7 +61,9 @@ class TestGpuBatch(unittest.TestCase):
         self.store = Store(str(self.tmp / "c.db"))
         self.cache = CacheManager(self.store)
         self.remote = FakeRemote(self.tmp / "server")
-        self.gpu = GpuBatch(self.cache, self.remote, str(self.tmp / "state"), str(self.tmp / "figs"))
+        self.alerts = []
+        self.gpu = GpuBatch(self.cache, self.remote, str(self.tmp / "state"), str(self.tmp / "figs"),
+                            notify=self.alerts.append)
 
     def tearDown(self):
         self.store.close()
@@ -120,6 +124,46 @@ class TestGpuBatch(unittest.TestCase):
     def test_text_to_sections_skips_empty(self):
         self.assertEqual(text_to_sections(""), {})
         self.assertEqual(list(text_to_sections("## A\n\n## B\n내용").values()), [{"title": "B", "content": "내용"}])
+
+    def test_failed_batch_alerts_with_reason_and_give_up(self):
+        for i in range(2):
+            batch_id = self.gpu.submit([(URL, "Paper One", INFO)])
+            (self.remote.root / "batches" / batch_id / "status").write_text("failed\n")
+            self.gpu.collect()
+        self.assertEqual(len(self.alerts), 2)
+        self.assertIn("실패(서버에서 실패): 1편", self.alerts[0])
+        self.assertIn("AttributeError", self.alerts[0])
+        self.assertNotIn("더 보내지 않아", self.alerts[0])
+        self.assertIn("1편은 두 번째 실패라 더 보내지 않아", self.alerts[1])
+
+    def test_slow_batch_alerts_once(self):
+        batch_id = self.gpu.submit([(URL, "Paper One", INFO)])
+        (self.remote.root / "batches" / batch_id / "status").write_text("queued 12\n")
+        state = json.loads(self.gpu.state_path.read_text())
+        state[batch_id]["submitted_at"] -= 13 * 3600
+        self.gpu.state_path.write_text(json.dumps(state))
+        self.gpu.collect()
+        self.gpu.collect()
+        self.assertEqual(len(self.alerts), 1)
+        self.assertIn("12시간", self.alerts[0])
+        self.assertEqual(self.gpu.pending_infos(), {INFO})
+
+    def test_partial_batch_alerts(self):
+        batch_id = self.gpu.submit([(URL, "Paper One", INFO), (URL2, "Paper Two", INFO2)])
+        self._finish(batch_id, [{"arxiv_id": "2611.00001", "paper_info": INFO, "model": "m", "summary": SUMMARY},
+                                {"arxiv_id": "2611.00002", "paper_info": INFO2, "error": "stage1 JSON 파싱 실패"}])
+        self.gpu.collect()
+        self.assertEqual(len(self.alerts), 1)
+        self.assertIn("요약 1/2편", self.alerts[0])
+
+    def test_notify_error_does_not_break_collect(self):
+        def boom(text):
+            raise RuntimeError("slack down")
+        self.gpu.notify = boom
+        batch_id = self.gpu.submit([(URL, "Paper One", INFO)])
+        (self.remote.root / "batches" / batch_id / "status").write_text("failed\n")
+        self.gpu.collect()
+        self.assertEqual(json.loads(self.gpu.state_path.read_text())[batch_id]["status"], "abandoned")
 
     def test_running_batch_stays_pending(self):
         batch_id = self.gpu.submit([(URL, "Paper One", INFO)])
