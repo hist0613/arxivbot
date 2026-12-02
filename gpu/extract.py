@@ -79,12 +79,39 @@ def walk(node: Tag, out: list[str], figures: list[dict], base: str):
 def extract(html: str) -> dict:
     soup = BeautifulSoup(html, "html.parser")
     article = soup.find("article") or soup.body
+    if article is None:  # 본문 없는 응답(오류·빈 페이지). 2026-11-30 이 한 편 때문에 982편 배치가 죽었다
+        return {"text": "", "figures": [], "html_note": "no article"}
     # 이미지 src 는 "2611.21885v2/x1.png" 처럼 html/ 아래 상대경로다
     base = "https://arxiv.org/html/"
     out, figures = [], []
     walk(article, out, figures, base)
     text = "\n".join(out)
     return {"text": text, "figures": figures}
+
+
+def fetch_and_extract(arxiv_id: str, rec: dict) -> str:
+    """논문 한 편. 어떤 실패도 그 논문만 본문 없이(초록만으로 요약되게) 남기고 배치는 계속 간다.
+    2026-12-01 timeout 한 번에 1282편 배치가 통째로 죽었다."""
+    url = f"https://arxiv.org/html/{arxiv_id}"
+    rec.update({"text": "", "figures": []})
+    for attempt in range(3):
+        try:
+            r = requests.get(url, headers=UA, timeout=60)
+        except requests.RequestException as e:
+            rec["html_error"] = f"{type(e).__name__}: {e}"[:300]
+            time.sleep(10 * (attempt + 1))
+            continue
+        if r.status_code != 200:
+            rec["html_status"] = r.status_code
+            return str(r.status_code)
+        try:
+            rec.update(extract(r.text))
+            rec["html_url"] = r.url
+            rec.pop("html_error", None)
+        except Exception as e:
+            rec.update({"text": "", "figures": [], "html_error": f"{type(e).__name__}: {e}"[:300]})
+        return "200"
+    return "error"
 
 
 def main(src: str, dst: str):
@@ -99,17 +126,11 @@ def main(src: str, dst: str):
         for i, p in enumerate(papers):
             if p["arxiv_id"] in done:
                 continue
-            url = f"https://arxiv.org/html/{p['arxiv_id']}"
-            r = requests.get(url, headers=UA, timeout=60)
             rec = dict(p)
-            if r.status_code == 200:
-                rec.update(extract(r.text))
-                rec["html_url"] = r.url
-            else:
-                rec.update({"text": "", "figures": [], "html_status": r.status_code})
+            status = fetch_and_extract(p["arxiv_id"], rec)
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
             f.flush()
-            print(i, p["arxiv_id"], r.status_code, len(rec["text"]), len(rec["figures"]), flush=True)
+            print(i, p["arxiv_id"], status, len(rec["text"]), len(rec["figures"]), flush=True)
             time.sleep(PAUSE_SEC)
 
 
