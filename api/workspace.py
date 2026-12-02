@@ -432,23 +432,34 @@ class Workspace:
                 # text는 blocks가 있어도 알림 미리보기용 폴백으로 함께 보낸다.
                 # 블록이 거절당하면 요약이 통째로 날아가므로 text로 재시도한다.
                 blocks = content.get("message_blocks")
-                try:
-                    reply = client.chat_postMessage(
-                        channel=self.allowed_channel,
-                        text=content["message_content"],
-                        thread_ts=thread_ts,
-                        **({"blocks": blocks} if blocks else {}),
+                figure = content.get("figure")
+                # 그림은 요약과 한 메시지에 넣는다. 따로 올리면 files_upload_v2 가 비동기라
+                # 그림이 다음 논문 요약 뒤에 붙는다(2026-12-02 #arxivbot).
+                fig_blocks = self._figure_blocks(client, figure) if blocks else None
+                reply = None
+                if fig_blocks:
+                    reply = await self._post_with_figure(
+                        client, thread_ts, content["message_content"], blocks + fig_blocks
                     )
-                except Exception as e:
-                    if not blocks:
-                        raise
-                    logger.error(f"postMessage with blocks failed ({e}); text로 폴백")
-                    reply = client.chat_postMessage(
-                        channel=self.allowed_channel,
-                        text=content["message_content"],
-                        thread_ts=thread_ts,
-                    )
-                self._upload_figure(client, content.get("figure"), thread_ts)
+                if reply is None:
+                    try:
+                        reply = client.chat_postMessage(
+                            channel=self.allowed_channel,
+                            text=content["message_content"],
+                            thread_ts=thread_ts,
+                            **({"blocks": blocks} if blocks else {}),
+                        )
+                    except Exception as e:
+                        if not blocks:
+                            raise
+                        logger.error(f"postMessage with blocks failed ({e}); text로 폴백")
+                        reply = client.chat_postMessage(
+                            channel=self.allowed_channel,
+                            text=content["message_content"],
+                            thread_ts=thread_ts,
+                        )
+                    # 한 메시지에 못 넣었으면 예전처럼 따로 올린다(순서는 어긋날 수 있다)
+                    self._upload_figure(client, figure, thread_ts)
                 add_posted(
                     store,
                     ts=reply["ts"],
@@ -464,6 +475,45 @@ class Workspace:
                 await self._apply_rate_limit()
         save_store(store)
 
+    @staticmethod
+    def _figure_caption(figure: dict) -> str:
+        return f"*{figure.get('label') or 'Figure'}* {figure.get('description', '')}".strip()
+
+    def _figure_blocks(self, client, figure: dict | None):
+        """그림을 채널에 공유하지 않고 올려 두고, 요약 메시지에 붙일 image·context 블록을 만든다.
+        arXiv HTML 그림 절반 이상이 SVG 라 URL 로는 못 넣고 서버가 PNG 로 바꾼 파일을 올린다."""
+        if not figure or not os.path.exists(figure.get("path", "")):
+            return None
+        try:
+            up = client.files_upload_v2(
+                file=figure["path"],
+                filename=os.path.basename(figure["path"]),
+                title=figure.get("label") or "figure",
+            )
+            file_id = up["file"]["id"]
+        except Exception as e:
+            logger.error(f"figure upload failed ({e})")
+            return None
+        return [
+            {"type": "image", "slack_file": {"id": file_id}, "alt_text": figure.get("label") or "figure"},
+            {"type": "context", "elements": [{"type": "mrkdwn", "text": self._figure_caption(figure)}]},
+        ]
+
+    async def _post_with_figure(self, client, thread_ts: str, text: str, blocks: list, tries: int = 6):
+        """방금 올린 파일은 Slack 이 처리하기 전까지 image 블록이 invalid_blocks 로 거절된다(실측 2초 안팎).
+        잠깐씩 기다리며 다시 보내고, 끝내 안 되면 None 을 돌려 호출부가 그림 없이 게시하게 한다."""
+        for attempt in range(tries):
+            try:
+                return client.chat_postMessage(
+                    channel=self.allowed_channel, text=text, thread_ts=thread_ts, blocks=blocks
+                )
+            except Exception as e:
+                if "invalid_blocks" not in str(e) or attempt == tries - 1:
+                    logger.error(f"postMessage with figure failed ({e}); 그림 따로")
+                    return None
+                await asyncio.sleep(2)
+        return None
+
     def _upload_figure(self, client, figure: dict | None, thread_ts: str):
         """GPU 배치가 고른 대표 그림을 요약 바로 아래 스레드 답글로 올린다.
 
@@ -478,7 +528,7 @@ class Workspace:
                 thread_ts=thread_ts,
                 file=figure["path"],
                 title=figure.get("label") or "figure",
-                initial_comment=f"*{figure.get('label') or 'Figure'}* {figure.get('description', '')}".strip(),
+                initial_comment=self._figure_caption(figure),
             )
         except Exception as e:
             logger.error(f"figure upload failed ({e}); 요약만 게시")
