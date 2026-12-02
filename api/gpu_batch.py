@@ -107,9 +107,16 @@ class Remote:
 MAX_ATTEMPTS = 2  # 두 번 보내도 요약이 안 온 논문은 더 보내지 않는다(게시도 되지 않는다)
 
 
+SLOW_HOURS = 12  # 이만큼 지나도 안 끝난 배치는 한 번 알린다(카드를 못 받아 큐에 묶인 경우 등)
+PARTIAL_RATIO = 0.95  # 받은 요약이 이 비율 아래면 알린다
+
+
 class GpuBatch:
-    def __init__(self, cache, remote: Remote, state_dir: str, figure_dir: str, max_age_hours: float = 36):
+    def __init__(self, cache, remote: Remote, state_dir: str, figure_dir: str, max_age_hours: float = 36,
+                 notify=None):
+        """notify(text): 사람이 봐야 할 일(배치 실패·지연·부분 실패)을 알릴 함수. 없으면 로그만 남긴다."""
         self.cache = cache
+        self.notify = notify
         self.remote = remote
         self.state_dir = Path(state_dir)
         self.figure_dir = Path(figure_dir)
@@ -142,6 +149,24 @@ class GpuBatch:
                     counts[info] = counts.get(info, 0) + 1
         return counts
 
+    def _alert(self, text: str):
+        logger.warning(f"[gpu] {text}")
+        if self.notify:
+            try:
+                self.notify(text)
+            except Exception as e:  # 알림이 실패해도 배치는 계속한다
+                logger.error(f"[gpu] 알림 실패: {e}")
+
+    def _failure_reason(self, batch_id: str) -> str:
+        """서버 로그 끝에서 원인 몇 줄. 못 읽으면 빈 문자열."""
+        cmd = (f"(tail -n 2 batches/{batch_id}/run.log; "
+               f"f=$(ls -t batches/{batch_id}/job-*.out 2>/dev/null | head -1); "
+               f"[ -n \"$f\" ] && grep -E 'Error|FAIL|died|not up|다시 제출|  - ' \"$f\" | tail -n 3) 2>/dev/null | cut -c1-300")
+        try:
+            return self.remote.run(cmd).strip()
+        except Exception:
+            return ""
+
     # --- 1. 결과 받기 ---
 
     def collect(self) -> int:
@@ -173,14 +198,38 @@ class GpuBatch:
                 batch["imported"] = done_infos
                 batch["status"] = "collected"
                 batch["collected_at"] = time.time()
-                logger.info(f"[gpu] {batch_id} 받음: 요약 {n}/{len(batch['papers'])}편")
+                total = len(batch["papers"])
+                logger.info(f"[gpu] {batch_id} 받음: 요약 {n}/{total}편")
+                if total and n < total * PARTIAL_RATIO:
+                    self._alert(f"GPU 배치 {batch_id}: 요약 {n}/{total}편만 받았습니다. 빠진 {total - n}편은 다음 실행에서 다시 보냅니다.")
             elif status == "failed" or time.time() - batch["submitted_at"] > self.max_age_sec:
                 batch["status"] = "abandoned"
-                logger.warning(f"[gpu] {batch_id} 버림({status}). 그 논문들은 다음 submit 때 다시 보낸다")
+                why = "서버에서 실패" if status == "failed" else f"{self.max_age_sec / 3600:.0f}시간 안에 안 끝남(마지막 상태: {status})"
+                attempts = self._attempts_after(state)
+                given_up = sum(1 for info in batch["papers"] if attempts.get(info, 0) >= MAX_ATTEMPTS)
+                tail = self._failure_reason(batch_id)
+                msg = f"GPU 배치 {batch_id} 실패({why}): {len(batch['papers'])}편."
+                if given_up:
+                    msg += f" 그중 {given_up}편은 두 번째 실패라 더 보내지 않아 게시되지 않습니다."
+                if tail:
+                    msg += f"\n```\n{tail}\n```"
+                self._alert(msg)
             else:
                 logger.info(f"[gpu] {batch_id} 진행 중: {status}")
+                if not batch.get("alerted_slow") and time.time() - batch["submitted_at"] > SLOW_HOURS * 3600:
+                    batch["alerted_slow"] = True
+                    self._alert(f"GPU 배치 {batch_id}: 보낸 지 {SLOW_HOURS}시간이 지났는데 아직 안 끝났습니다(상태: {status}).")
         self._save(state)
         return imported
+
+    @staticmethod
+    def _attempts_after(state: dict) -> dict:
+        counts = {}
+        for b in state.values():
+            if b["status"] in ("collected", "abandoned"):
+                for info in set(b["papers"]) - set(b.get("imported", [])):
+                    counts[info] = counts.get(info, 0) + 1
+        return counts
 
     def _collect_full_texts(self, batch_id: str, local: Path):
         """서버가 뽑은 전문을 받아 full_contents 에 넣는다. 그림 파일은 받지 않는다(대표 그림만 figs/ 로 온다).

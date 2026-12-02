@@ -58,6 +58,7 @@ python main.py
 `.env` 에 `SUMMARY_BACKEND=gpu` 를 넣으면 매일 배치 요약을 랩 GPU 서버의 slurm job 이 맡습니다. 논문 전문을 읽고, 대표 그림 한 장을 골라 요약 아래에 올립니다. job 이 끝난 뒤의 배치 실행에서 게시되므로 몇 시간 늦을 수 있습니다. 멘션 답변은 그대로 OpenAI 를 씁니다.
 
 - `.env`: `GPU_SSH_HOST`(ssh config 의 Host 별칭), `GPU_REMOTE_DIR`(서버 작업 폴더)
+- `.env`: `GPU_ALERT_SLACK`(Slack 사용자 ID 또는 채널 ID). 배치가 실패하거나 12시간 넘게 안 끝나거나 요약이 95% 미만으로 오면 여기로 알립니다
 - 서버 작업 폴더: `gpu/server.env.example` 을 `server.env` 로 복사해 채웁니다
 - Slack 앱: `files:write` 스코프
 
