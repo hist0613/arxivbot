@@ -5,6 +5,7 @@ import hashlib
 from datetime import datetime, timedelta, timezone
 from collections import defaultdict
 
+from api.atomic_file import atomic_write
 from settings import PAPERS_STORE_PATH, REACTION_HASH_SALT, HARVEST_WINDOW_DAYS
 
 
@@ -21,7 +22,7 @@ def load_store(path: str = PAPERS_STORE_PATH) -> dict:
 
 def save_store(store: dict, path: str = PAPERS_STORE_PATH) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as fp:
+    with atomic_write(path) as fp:
         json.dump(store, fp, ensure_ascii=False, indent=2)
 
 

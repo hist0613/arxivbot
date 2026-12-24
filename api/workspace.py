@@ -11,6 +11,7 @@ import discord
 from discord import HTTPException
 
 from api.arxiv import get_paper_info
+from api.atomic_file import atomic_write
 from api.cache import CacheManager
 from api.reactions import load_store, save_store, add_posted
 from api.logger import logger
@@ -144,7 +145,7 @@ class Workspace:
 
     def _update_old_paper_set(self, paper_info: str):
         self.old_paper_set.add(paper_info)
-        with open(OLD_PAPER_SET_PATH.format(self.workspace), "wb") as fp:
+        with atomic_write(OLD_PAPER_SET_PATH.format(self.workspace), "wb") as fp:
             pickle.dump(self.old_paper_set, fp)
 
     def has_new_papers(self, new_papers):
