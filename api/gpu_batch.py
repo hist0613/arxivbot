@@ -11,7 +11,6 @@ settings 의 GPU_SSH_HOST(ssh config Host 별칭), GPU_REMOTE_DIR 로 받는다.
 """
 
 import json
-import os
 import shutil
 import subprocess
 import time
@@ -19,6 +18,7 @@ from datetime import datetime
 from pathlib import Path
 
 from api.arxiv import parse_arxiv_ref
+from api.atomic_file import atomic_write
 from api.logger import logger
 
 REPO_DIR = Path(__file__).resolve().parent.parent
@@ -133,9 +133,8 @@ class GpuBatch:
         return {}
 
     def _save(self, state: dict):
-        tmp = self.state_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
-        os.replace(tmp, self.state_path)
+        with atomic_write(self.state_path) as fp:
+            json.dump(state, fp, ensure_ascii=False, indent=1)
 
     def pending_infos(self) -> set:
         return {info for b in self._load().values() if b["status"] == "submitted" for info in b["papers"]}
